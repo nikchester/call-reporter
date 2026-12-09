@@ -16,14 +16,14 @@ from . import __version__
 from .audio import MediaError, extract_audio, probe
 from .transcribe import (
     DEFAULT_WHISPER_MODEL,
+    default_threads,
     format_ts,
     load_transcript,
     save_transcript,
     transcribe,
     transcript_text,
 )
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+from .whispercpp import PROJECT_ROOT, WhisperCppError, find_whisper_cli
 
 
 def _log(msg: str = "") -> None:
@@ -49,6 +49,56 @@ def _progress_printer(started: float):
     return show
 
 
+def resolve_engine(requested: str) -> str:
+    """auto: whisper.cpp (GPU via Vulkan) if whisper-cli is built/installed, else faster-whisper (CPU)."""
+    if requested == "faster-whisper":
+        return requested
+    if find_whisper_cli():
+        return "whisper-cpp"
+    if requested == "whisper-cpp":
+        raise MediaError("whisper-cli not found. Build it: scripts\\build-whisper-cpp.cmd "
+                         "(or set CALL_REPORT_WHISPER_CLI to its path).")
+    return "faster-whisper"
+
+
+def _language(args: argparse.Namespace) -> str | None:
+    return None if args.language == "auto" else args.language
+
+
+def _transcribe_whisper_cpp(wav: Path, duration_str: str | None, args: argparse.Namespace, started: float):
+    from . import whispercpp
+
+    gpu = args.device != "cpu"
+    _log(f"[1/2] Распознаю речь: whisper.cpp на {'видеокарте (Vulkan)' if gpu else 'CPU'}, "
+         f"модель {whispercpp.ggml_model_name(args.whisper_model)}, длительность {duration_str or '?'}…")
+    model, vad = whispercpp.ensure_models(args.whisper_model, log=_log)
+    return whispercpp.transcribe(
+        wav,
+        cli=find_whisper_cli(),
+        model=model,
+        vad=vad,
+        language=_language(args),
+        beam_size=args.beam_size or 1,
+        threads=default_threads(),
+        gpu=gpu,
+        on_progress=_progress_printer(started),
+    )
+
+
+def _transcribe_faster_whisper(wav: Path, duration_str: str | None, args: argparse.Namespace, started: float):
+    _log(f"[1/2] Распознаю речь: faster-whisper на CPU, модель {args.whisper_model}, "
+         f"длительность {duration_str or '?'}…")
+    _log("      Первый запуск скачивает модель (~1.5 ГБ). На CPU час записи распознаётся ~45 минут.")
+    return transcribe(
+        wav,
+        model_size=args.whisper_model,
+        language=_language(args),
+        beam_size=args.beam_size or 5,
+        device=args.device,
+        on_progress=_progress_printer(started),
+    )
+
+
 def process_video(video: Path, out_dir: Path, args: argparse.Namespace) -> Path:
     if not video.is_file():
         raise MediaError(f"File not found: {video}")
@@ -64,24 +114,27 @@ def process_video(video: Path, out_dir: Path, args: argparse.Namespace) -> Path:
         _log(f"[1/2] Расшифровка уже есть, беру готовую: {json_path}")
         segments, _ = load_transcript(json_path)
     else:
-        _log(f"[1/2] Распознаю речь (whisper `{args.whisper_model}`, длительность {duration_str or '?'})…")
-        _log("      Первый запуск скачивает модель (~1.5 ГБ). На CPU это займёт время.")
+        engine = resolve_engine(args.engine)
         started = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="call-report-") as tmp:
             wav = extract_audio(video, Path(tmp) / "audio.wav")
-            segments, lang = transcribe(
-                wav,
-                model_size=args.whisper_model,
-                language=None if args.language == "auto" else args.language,
-                beam_size=args.beam_size,
-                device=args.device,
-                on_progress=_progress_printer(started),
-            )
+            if engine == "whisper-cpp":
+                try:
+                    segments, lang = _transcribe_whisper_cpp(wav, duration_str, args, started)
+                except WhisperCppError as e:
+                    if args.engine != "auto":
+                        raise MediaError(str(e)) from e
+                    _log(f"\n      whisper.cpp не сработал, перехожу на faster-whisper (CPU):\n{e}")
+                    engine = "faster-whisper"
+                    started = time.monotonic()
+            if engine == "faster-whisper":
+                segments, lang = _transcribe_faster_whisper(wav, duration_str, args, started)
         _log(f"\n      Готово за {format_ts(time.monotonic() - started)}, фрагментов: {len(segments)}")
         save_transcript(segments, out_dir, {
             "source_file": video.name,
             "duration": info.duration,
             "language": lang,
+            "engine": engine,
             "whisper_model": args.whisper_model,
         })
 
@@ -167,8 +220,14 @@ def build_parser() -> argparse.ArgumentParser:
                         f"(по умолчанию {DEFAULT_WHISPER_MODEL})")
     g.add_argument("--language", default=env("CALL_REPORT_LANGUAGE", "ru"),
                    help="язык речи: ru, en… или auto (по умолчанию ru)")
-    g.add_argument("--beam-size", type=int, default=5, help="1 — быстрее, 5 — точнее (по умолчанию 5)")
-    g.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    g.add_argument("-e", "--engine", default=env("CALL_REPORT_ENGINE", "auto"),
+                   choices=["auto", "whisper-cpp", "faster-whisper"],
+                   help="auto — whisper.cpp на видеокарте, если собран (scripts\\build-whisper-cpp.cmd), "
+                        "иначе faster-whisper на CPU")
+    g.add_argument("--beam-size", type=int, default=None,
+                   help="1 — быстрее, 5 — точнее (по умолчанию: whisper.cpp — 1, faster-whisper — 5)")
+    g.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
+                   help="cpu — не использовать видеокарту")
     g.add_argument("--retranscribe", action="store_true", help="распознать заново, даже если расшифровка уже есть")
     g.add_argument("--transcript-only", action="store_true", help="только расшифровка, без отчёта")
 

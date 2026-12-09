@@ -4,11 +4,12 @@
 краткое содержание, темы, решения, задачи с ответственными и сроками, открытые вопросы.
 
 ```
-meeting.mp4 ──ffmpeg──▶ audio.wav ──faster-whisper (локально)──▶ transcript ──Claude──▶ report.md
+meeting.mp4 ──ffmpeg──▶ audio.wav ──whisper (локально: видеокарта или CPU)──▶ transcript ──Claude──▶ report.md
 ```
 
-- Речь распознаётся **локально** через [faster-whisper](https://github.com/SYSTRAN/faster-whisper).
-  Видео и аудио никуда не отправляются.
+- Речь распознаётся **локально**: через [whisper.cpp](https://github.com/ggml-org/whisper.cpp) на видеокарте
+  (Vulkan: AMD, Intel, NVIDIA, в том числе встроенные) или через
+  [faster-whisper](https://github.com/SYSTRAN/faster-whisper) на CPU. Видео и аудио никуда не отправляются.
 - В Claude уходит только текст расшифровки.
 - Расшифровка сохраняется. Если отчёт не получился, повторный запуск возьмёт готовую расшифровку
   и не будет распознавать заново.
@@ -43,6 +44,15 @@ meeting.mp4 ──ffmpeg──▶ audio.wav ──faster-whisper (локальн
 `go install github.com/anthropics/anthropic-cli/v2/cmd/ant@latest`. Ключ API из `.env` программа
 не передаёт в Claude Code, чтобы тот не переключился с подписки на оплату по токенам.
 
+3. Необязательно, но ускоряет распознавание в 2,5 раза: соберите `whisper.cpp` для видеокарты.
+   1. Установите Vulkan SDK: `winget install KhronosGroup.VulkanSDK`.
+   2. В Visual Studio Installer добавьте в Visual Studio 2022: «MSVC x64/x86 build tools»,
+      «Windows SDK», «C++ CMake tools».
+   3. Откройте новый терминал и выполните `scripts\build-whisper-cpp.cmd`. Сборка займёт 10–20 минут.
+
+   Программа сама найдёт `.whisper-cpp\bin\whisper-cli.exe` и при первом запуске скачает модели
+   (~0.9 ГБ) в `.whisper-cpp\models`. Если `whisper.cpp` не сработает, программа перейдёт на faster-whisper.
+
 ## Использование
 
 Самый простой способ на Windows: перетащите MP4 на `report.bat`.
@@ -74,8 +84,10 @@ uv run call-report day1.mp4 day2.mp4 -o C:\Отчёты
 | `-p`, `--participants` | участники и роли |
 | `--date` | дата для отчёта, если в файле она неверная |
 | `--template FILE` | свой шаблон отчёта (см. `src/call_reporter/templates/report_template.md`) |
+| `-e`, `--engine` | `auto` (по умолчанию), `whisper-cpp` (видеокарта) или `faster-whisper` (CPU) |
 | `--whisper-model` | `small` — быстрее, `large-v3` — точнее; по умолчанию `large-v3-turbo` |
-| `--beam-size 1` | распознавание примерно вдвое быстрее, чуть менее точно |
+| `--beam-size` | 1 — быстрее, 5 — точнее; по умолчанию 1 для whisper.cpp и 5 для faster-whisper |
+| `--device cpu` | не использовать видеокарту |
 | `--language auto` | автоопределение языка речи (по умолчанию `ru`) |
 | `--transcript-only` | только расшифровка, без Claude |
 | `--retranscribe` | распознать заново, даже если расшифровка уже есть |
@@ -86,10 +98,16 @@ uv run call-report day1.mp4 day2.mp4 -o C:\Отчёты
 
 ## Сколько это занимает и стоит
 
-- **Распознавание.** На CPU ноутбука (Ryzen 5 5500U, 6 ядер) модель `large-v3-turbo` работает примерно
-  со скоростью воспроизведения: час записи — около часа. `--beam-size 1` или `--whisper-model small`
-  ускоряют в 2–4 раза. С NVIDIA GPU (CUDA) — в разы быстрее. Первый запуск скачивает модель (~1.5 ГБ)
-  в кэш Hugging Face.
+- **Распознавание.** Замер на ноутбуке с Ryzen 5 5500U (6 ядер, встроенная Radeon, 8 ГБ RAM),
+  модель `large-v3-turbo`, русская речь:
+
+  | Движок | Час записи |
+  |--------|-----------|
+  | faster-whisper, CPU, `beam 5` | ~48 мин |
+  | faster-whisper, CPU, `beam 1` | ~43 мин |
+  | whisper.cpp, встроенная Radeon (Vulkan), `beam 1` + VAD | **~19 мин** |
+
+  На дискретной видеокарте whisper.cpp работает в разы быстрее.
 - **Отчёт.** Час разговора — это ~15–30 тыс. токенов. Отчёт пишется за 0.5–3 минуты.
   Через `claude-code` он расходует лимиты подписки, через `api` стоит порядка $0.1–0.4
   на `claude-opus-5-5`.
@@ -115,7 +133,9 @@ uv run pytest
 Структура:
 
 - `src/call_reporter/audio.py` — извлечение звука и метаданных через ffmpeg/ffprobe;
-- `src/call_reporter/transcribe.py` — распознавание речи, сохранение и загрузка расшифровки;
+- `src/call_reporter/transcribe.py` — распознавание через faster-whisper, сохранение и загрузка расшифровки;
+- `src/call_reporter/whispercpp.py` — распознавание через `whisper-cli` (whisper.cpp), скачивание моделей;
+- `scripts/build-whisper-cpp.cmd` — сборка whisper.cpp с Vulkan;
 - `src/call_reporter/report.py` — промпт, вызов Claude API и файл промпта для claude.ai;
 - `src/call_reporter/claude_code.py` — вызов Claude Code (`claude -p`);
 - `src/call_reporter/templates/report_template.md` — шаблон отчёта;

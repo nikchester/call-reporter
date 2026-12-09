@@ -23,7 +23,7 @@ def format_ts(seconds: float) -> str:
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
-def _default_threads() -> int:
+def default_threads() -> int:
     # CTranslate2 gains little from SMT siblings; use roughly the physical core count.
     logical = os.cpu_count() or 4
     return max(1, logical // 2) if logical >= 4 else logical
@@ -60,7 +60,7 @@ def transcribe(
     from faster_whisper import WhisperModel  # heavy import: keep it out of CLI start-up
 
     model = WhisperModel(model_size, device=device, compute_type=compute_type,
-                         cpu_threads=_default_threads())
+                         cpu_threads=default_threads())
     segments_iter, info = model.transcribe(
         load_wav_16k_mono(audio),
         language=language or None,
