@@ -92,9 +92,8 @@ def process_video(video: Path, out_dir: Path, args: argparse.Namespace) -> Path:
         _log(f"Расшифровка: {out_dir / 'transcript.txt'}")
         return out_dir / "transcript.txt"
 
-    from .report import CallMeta, generate_report, load_template  # anthropic import only when needed
+    from .report import DEFAULT_CLAUDE_MODEL, CallMeta, build_prompt_file, generate_report, load_template
 
-    _log(f"[2/2] Составляю отчёт (Claude `{args.model}`, effort {args.effort})…")
     meta = CallMeta(
         source_file=video.name,
         date=date_str,
@@ -103,24 +102,45 @@ def process_video(video: Path, out_dir: Path, args: argparse.Namespace) -> Path:
         participants=args.participants,
         language=args.report_language,
     )
-    received = 0
+    transcript = transcript_text(segments)
+    template = load_template(args.template)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    def on_text(chunk: str) -> None:
-        nonlocal received
-        received += len(chunk)
-        print(f"\r      получено символов: {received}", end="", file=sys.stderr, flush=True)
+    if args.backend == "prompt":
+        prompt_path = out_dir / "prompt.md"
+        prompt_path.write_text(build_prompt_file(transcript, meta, template), encoding="utf-8")
+        _log(f"[2/2] Промпт для claude.ai: {prompt_path}")
+        _log("      Вставьте его содержимое в новый чат claude.ai (или приложите файл),")
+        _log(f"      а ответ сохраните как {out_dir / 'report.md'}")
+        return prompt_path
 
-    report = generate_report(
-        transcript_text(segments),
-        meta,
-        template=load_template(args.template),
-        model=args.model,
-        effort=args.effort,
-        on_text=on_text,
-    )
+    if args.backend == "claude-code":
+        from .claude_code import generate_report_claude_code
+
+        _log(f"[2/2] Составляю отчёт через Claude Code (модель {args.model or 'по умолчанию'}, "
+             f"effort {args.effort})…")
+
+        def on_tick(elapsed: float) -> None:
+            print(f"\r      Claude пишет отчёт… прошло {format_ts(elapsed)}", end="", file=sys.stderr, flush=True)
+
+        report = generate_report_claude_code(
+            transcript, meta, template=template, model=args.model, effort=args.effort,
+            strip_env=args.dotenv_keys, on_tick=on_tick,
+        )
+    else:
+        model = args.model or DEFAULT_CLAUDE_MODEL
+        _log(f"[2/2] Составляю отчёт через Claude API (`{model}`, effort {args.effort})…")
+        received = 0
+
+        def on_text(chunk: str) -> None:
+            nonlocal received
+            received += len(chunk)
+            print(f"\r      получено символов: {received}", end="", file=sys.stderr, flush=True)
+
+        report = generate_report(transcript, meta, template=template, model=model,
+                                 effort=args.effort, on_text=on_text)
     _log("")
     report_path = out_dir / "report.md"
-    out_dir.mkdir(parents=True, exist_ok=True)
     report_path.write_text(report + "\n", encoding="utf-8")
     _log(f"Отчёт: {report_path}")
     return report_path
@@ -153,7 +173,13 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--transcript-only", action="store_true", help="только расшифровка, без отчёта")
 
     c = p.add_argument_group("Claude")
-    c.add_argument("--model", default=env("CALL_REPORT_CLAUDE_MODEL", "claude-opus-5-5"))
+    c.add_argument("-b", "--backend", default=env("CALL_REPORT_BACKEND", "claude-code"),
+                   choices=["claude-code", "api", "prompt"],
+                   help="claude-code — через Claude Code по вашей подписке (по умолчанию); "
+                        "api — через Claude API по ключу; prompt — сохранить prompt.md для claude.ai")
+    c.add_argument("--model", default=env("CALL_REPORT_CLAUDE_MODEL"),
+                   help="модель Claude (по умолчанию: claude-code — модель из настроек Claude Code, "
+                        "api — claude-opus-5-5)")
     c.add_argument("--effort", default=env("CALL_REPORT_EFFORT", "high"),
                    choices=["low", "medium", "high", "xhigh", "max"])
 
@@ -169,10 +195,16 @@ def main(argv: list[str] | None = None) -> int:
             pass
     # Windows without Developer Mode can't symlink; HF falls back to copies and warns every run.
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    env_before = set(os.environ)
     load_dotenv(PROJECT_ROOT / ".env")
     load_dotenv()  # .env in the current folder, if any
 
     args = build_parser().parse_args(argv)
+    # Keys that came from .env only: hidden from Claude Code so a key meant for `--backend api`
+    # doesn't silently switch Claude Code from the user's plan to per-token API billing.
+    args.dotenv_keys = sorted(
+        k for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") if k in os.environ and k not in env_before
+    )
     many = len(args.videos) > 1
     failed = 0
     for video in args.videos:
@@ -191,6 +223,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _explain(e: Exception) -> str:
+    from .report import ReportError
+
+    if isinstance(e, ReportError):
+        return f"{e} Расшифровка сохранена, повторный запуск возьмёт её."
     try:
         import anthropic
     except ImportError:

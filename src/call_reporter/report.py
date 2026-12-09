@@ -1,13 +1,15 @@
-"""Build the report from a transcript with the Claude API."""
+"""The report prompt (shared by all backends), the Claude API backend and the prompt-file backend."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
-import anthropic
+if TYPE_CHECKING:
+    import anthropic
 
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
 DEFAULT_EFFORT = "high"
@@ -79,6 +81,27 @@ def build_user_message(transcript: str, meta: CallMeta, template: str) -> str:
     )
 
 
+_FENCE = re.compile(r"\A```[a-zA-Z]*\n(?P<body>.*)\n```\Z", re.DOTALL)
+
+
+def clean_report(text: str) -> str:
+    """Strip whitespace and a ```markdown fence wrapped around the whole answer, if the model added one."""
+    text = text.strip()
+    m = _FENCE.match(text)
+    return m.group("body").strip() if m else text
+
+
+# --- backend: prompt file for manual use in claude.ai -------------------------------------------
+
+def build_prompt_file(transcript: str, meta: CallMeta, template: str | None = None) -> str:
+    return (
+        SYSTEM_PROMPT.strip() + "\n\n---\n\n"
+        + build_user_message(transcript, meta, template or default_template()) + "\n"
+    )
+
+
+# --- backend: Claude API ------------------------------------------------------------------------
+
 def generate_report(
     transcript: str,
     meta: CallMeta,
@@ -89,7 +112,11 @@ def generate_report(
     client: anthropic.Anthropic | None = None,
     on_text: Callable[[str], None] | None = None,
 ) -> str:
-    client = client or anthropic.Anthropic()
+    """Write the report through the Claude API (billed per token to the Claude Console account)."""
+    if client is None:
+        import anthropic
+
+        client = anthropic.Anthropic()
     user_message = build_user_message(transcript, meta, template or default_template())
 
     # Streaming: long transcripts + long reports would otherwise risk HTTP timeouts.
@@ -114,7 +141,7 @@ def generate_report(
         reason = getattr(details, "explanation", None) or getattr(details, "category", None) or "no details"
         raise ReportError(f"Claude declined to write the report: {reason}")
 
-    report = "".join(block.text for block in message.content if block.type == "text").strip()
+    report = clean_report("".join(block.text for block in message.content if block.type == "text"))
     if not report:
         raise ReportError(f"Empty response from Claude (stop_reason={message.stop_reason}).")
     if message.stop_reason == "max_tokens":

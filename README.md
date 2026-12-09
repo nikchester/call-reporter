@@ -4,12 +4,12 @@
 краткое содержание, темы, решения, задачи с ответственными и сроками, открытые вопросы.
 
 ```
-meeting.mp4 ──ffmpeg──▶ audio.wav ──faster-whisper (локально)──▶ transcript ──Claude API──▶ report.md
+meeting.mp4 ──ffmpeg──▶ audio.wav ──faster-whisper (локально)──▶ transcript ──Claude──▶ report.md
 ```
 
 - Речь распознаётся **локально** через [faster-whisper](https://github.com/SYSTRAN/faster-whisper).
   Видео и аудио никуда не отправляются.
-- В Claude API уходит только текст расшифровки.
+- В Claude уходит только текст расшифровки.
 - Расшифровка сохраняется. Если отчёт не получился, повторный запуск возьмёт готовую расшифровку
   и не будет распознавать заново.
 
@@ -31,10 +31,17 @@ meeting.mp4 ──ffmpeg──▶ audio.wav ──faster-whisper (локальн
    ```
    uv sync
    ```
-2. Дайте доступ к Claude API — любой из двух способов:
-   - вход через браузер: `ant auth login`. Нужен аккаунт Claude Console (это не аккаунт claude.ai).
-     CLI `ant` ставится командой `go install github.com/anthropics/anthropic-cli/v2/cmd/ant@latest`;
-   - или ключ API: скопируйте `.env.example` в `.env` и впишите `ANTHROPIC_API_KEY`.
+2. Выберите, через что Claude пишет отчёт (флаг `--backend`):
+
+| `--backend` | Как работает | Что нужно |
+|-------------|--------------|-----------|
+| `claude-code` (по умолчанию) | вызывает `claude -p` без инструментов и MCP-серверов; расход идёт в счёт вашей подписки Claude | установленный и авторизованный [Claude Code](https://claude.com/claude-code) |
+| `api` | Claude API, оплата по токенам (~$0.1–0.4 за час созвона) | `ant auth login` (аккаунт Claude Console) или `ANTHROPIC_API_KEY` в `.env` |
+| `prompt` | сохраняет `prompt.md`; вы вставляете его в чат claude.ai и сохраняете ответ как `report.md` | ничего |
+
+Для `--backend api`: CLI `ant` ставится командой
+`go install github.com/anthropics/anthropic-cli/v2/cmd/ant@latest`. Ключ API из `.env` программа
+не передаёт в Claude Code, чтобы тот не переключился с подписки на оплату по токенам.
 
 ## Использование
 
@@ -62,6 +69,7 @@ uv run call-report day1.mp4 day2.mp4 -o C:\Отчёты
 
 | Флаг | Что делает |
 |------|-----------|
+| `-b`, `--backend` | `claude-code` (по умолчанию), `api` или `prompt` |
 | `-c`, `--context` | о чём встреча |
 | `-p`, `--participants` | участники и роли |
 | `--date` | дата для отчёта, если в файле она неверная |
@@ -71,6 +79,7 @@ uv run call-report day1.mp4 day2.mp4 -o C:\Отчёты
 | `--language auto` | автоопределение языка речи (по умолчанию `ru`) |
 | `--transcript-only` | только расшифровка, без Claude |
 | `--retranscribe` | распознать заново, даже если расшифровка уже есть |
+| `--model` | модель Claude; для `claude-code` по умолчанию берётся модель из настроек Claude Code |
 | `--effort` | глубина анализа Claude: `low` … `max`; по умолчанию `high` |
 
 Значения по умолчанию можно задать в `.env` (см. `.env.example`).
@@ -81,8 +90,9 @@ uv run call-report day1.mp4 day2.mp4 -o C:\Отчёты
   со скоростью воспроизведения: час записи — около часа. `--beam-size 1` или `--whisper-model small`
   ускоряют в 2–4 раза. С NVIDIA GPU (CUDA) — в разы быстрее. Первый запуск скачивает модель (~1.5 ГБ)
   в кэш Hugging Face.
-- **Отчёт.** Час разговора — это ~15–30 тыс. токенов. Генерация отчёта на `claude-opus-5-5`
-  стоит порядка $0.1–0.4 и занимает 1–3 минуты.
+- **Отчёт.** Час разговора — это ~15–30 тыс. токенов. Отчёт пишется за 0.5–3 минуты.
+  Через `claude-code` он расходует лимиты подписки, через `api` стоит порядка $0.1–0.4
+  на `claude-opus-5-5`.
 
 ## Ограничения
 
@@ -106,6 +116,7 @@ uv run pytest
 
 - `src/call_reporter/audio.py` — извлечение звука и метаданных через ffmpeg/ffprobe;
 - `src/call_reporter/transcribe.py` — распознавание речи, сохранение и загрузка расшифровки;
-- `src/call_reporter/report.py` — промпт и вызов Claude API;
+- `src/call_reporter/report.py` — промпт, вызов Claude API и файл промпта для claude.ai;
+- `src/call_reporter/claude_code.py` — вызов Claude Code (`claude -p`);
 - `src/call_reporter/templates/report_template.md` — шаблон отчёта;
 - `src/call_reporter/cli.py` — командная строка.
