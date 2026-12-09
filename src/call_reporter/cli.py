@@ -152,7 +152,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="call-report",
         description="Отчёт по записи рабочего созвона: MP4 → расшифровка → отчёт в Markdown.",
     )
-    p.add_argument("videos", nargs="+", type=Path, help="видео- или аудиофайлы созвонов (mp4, mkv, webm, m4a…)")
+    p.add_argument("videos", nargs="*", type=Path, help="видео- или аудиофайлы созвонов (mp4, mkv, webm, m4a…)")
     p.add_argument("-o", "--output", type=Path,
                    help="папка для результата (по умолчанию <имя видео>_report рядом с видео)")
     p.add_argument("-c", "--context", help="о чём встреча: проект, цель — помогает точнее понять разговор")
@@ -200,6 +200,11 @@ def main(argv: list[str] | None = None) -> int:
     load_dotenv()  # .env in the current folder, if any
 
     args = build_parser().parse_args(argv)
+    if not args.videos:  # e.g. report.bat double-clicked instead of a file dropped on it
+        _log("Не указан файл созвона.\n"
+             "Перетащите MP4 на report.bat или выполните: uv run call-report <файл.mp4>\n"
+             "Все параметры: uv run call-report --help")
+        return 2
     # Keys that came from .env only: hidden from Claude Code so a key meant for `--backend api`
     # doesn't silently switch Claude Code from the user's plan to per-token API billing.
     args.dotenv_keys = sorted(

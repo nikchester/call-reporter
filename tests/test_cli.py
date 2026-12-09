@@ -32,3 +32,18 @@ def test_parse_time_ignores_bogus_dates():
     assert _parse_time({}) is None
     assert _parse_time({"creation_time": "1970-01-01T00:00:00.000000Z"}) is None
     assert _parse_time({"creation_time": "2026-12-09T08:30:00.000000Z"}).year == 2026
+
+
+def test_report_bat_is_ascii_and_avoids_trailing_backslash_quote():
+    bat = (Path(__file__).parents[1] / "report.bat").read_bytes()
+    bat.decode("ascii")  # cmd misparses multi-byte characters after chcp 65001
+    commands = [ln.strip() for ln in bat.decode().splitlines() if ln.strip() and not ln.strip().startswith("rem")]
+    assert 'cd /d "%~dp0"' in commands
+    assert not any('"%~dp0"' in c and c.startswith("uv ") for c in commands)
+
+
+def test_no_files_prints_hint(capsys):
+    from call_reporter.cli import main
+
+    assert main([]) == 2
+    assert "report.bat" in capsys.readouterr().err
